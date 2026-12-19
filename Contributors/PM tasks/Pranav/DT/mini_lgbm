@@ -1,0 +1,303 @@
+// Mini LightGBM: histogram-based, leaf-wise GBDT for MSE regression.
+// Numeric features, no missing values.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <random>
+#include <vector>
+using namespace std;
+
+// ---------- Step 1: binning ----------
+struct BinMapper {
+    vector<double> upper;  // bin b holds values <= upper[b]
+
+    void fit(vector<double> values, int max_bins) {  // max_bins <= 256
+        sort(values.begin(), values.end());
+        long long n = values.size();
+        upper.clear();
+        for (int k = 1; k < max_bins; k++) {
+            long long idx = k * n / max_bins - 1;
+            if (idx < 0) continue;
+            if (upper.empty() || values[idx] > upper.back())
+                upper.push_back(values[idx]);
+        }
+        upper.push_back(numeric_limits<double>::infinity());
+    }
+    uint8_t bin(double x) const {
+        return lower_bound(upper.begin(), upper.end(), x) - upper.begin();
+    }
+    int num_bins() const { return upper.size(); }
+};
+
+struct Dataset {
+    int n_rows = 0;
+    vector<BinMapper> mappers;          // one per feature
+    vector<vector<uint8_t>> bins;       // bins[feature][row]
+    vector<double> y;
+};
+
+// columns[f][i] = raw value of feature f for row i
+Dataset make_dataset(const vector<vector<double>>& columns, const vector<double>& y, int max_bins) {
+    Dataset d;
+    d.n_rows = y.size();
+    d.y = y;
+    int F = columns.size();
+    d.mappers.resize(F);
+    d.bins.assign(F, vector<uint8_t>(d.n_rows));
+    for (int f = 0; f < F; f++) {
+        d.mappers[f].fit(columns[f], max_bins);
+        for (int i = 0; i < d.n_rows; i++)
+            d.bins[f][i] = d.mappers[f].bin(columns[f][i]);
+    }
+    return d;
+}
+
+// ---------- Step 2: gradients (loss = 0.5 * (pred - y)^2) ----------
+double init_score(const vector<double>& y) {
+    return accumulate(y.begin(), y.end(), 0.0) / y.size();
+}
+
+void compute_gradients(const vector<double>& pred, const vector<double>& y,
+                       vector<double>& grad, vector<double>& hess) {
+    int n = y.size();
+    grad.resize(n);
+    hess.resize(n);
+    for (int i = 0; i < n; i++) {
+        grad[i] = pred[i] - y[i];
+        hess[i] = 1.0;
+    }
+}
+
+// ---------- Step 3: histograms and best split ----------
+struct HistBin {
+    double g = 0, h = 0;
+    int count = 0;
+};
+
+vector<HistBin> build_histogram(const vector<uint8_t>& feature_bins, const vector<int>& rows,
+                                const vector<double>& grad, const vector<double>& hess, int num_bins) {
+    vector<HistBin> Hist(num_bins);
+    for (int i : rows) {
+        Hist[feature_bins[i]].g += grad[i];
+        Hist[feature_bins[i]].h += hess[i];
+        Hist[feature_bins[i]].count += 1;
+    }
+    return Hist;
+}
+
+struct Split {
+    double gain = 0;     // only accept gain > 0
+    int feature = -1;    // -1 means no valid split
+    int bin = -1;
+};
+
+Split best_split_for_feature(const vector<HistBin>& hist, int feature, double lambda, int min_data) {
+    double G = 0, H = 0;
+    int N = 0;
+    for (const auto& b : hist) { G += b.g; H += b.h; N += b.count; }
+
+    double parent = G * G / (H + lambda);
+    Split best;
+    double gl = 0, hl = 0;
+    int nl = 0;
+
+    for (int b = 0; b + 1 < (int)hist.size(); b++) {
+        gl += hist[b].g;
+        hl += hist[b].h;
+        nl += hist[b].count;
+
+        int nr = N - nl;
+        if (nl < min_data || nr < min_data) continue;
+
+        double gr = G - gl, hr = H - hl;
+        double gain = gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent;
+        if (gain > best.gain) {
+            best.gain = gain;
+            best.feature = feature;
+            best.bin = b;
+        }
+    }
+    return best;
+}
+
+Split find_best_split(const Dataset& data, const vector<int>& rows, const vector<double>& grad,
+                      const vector<double>& hess, double lambda, int min_data) {
+    int n_features = data.bins.size();
+    Split best;
+    for (int f = 0; f < n_features; f++) {
+        auto hist = build_histogram(data.bins[f], rows, grad, hess, data.mappers[f].num_bins());
+        Split s = best_split_for_feature(hist, f, lambda, min_data);
+        if (s.gain > best.gain) best = s;
+    }
+    return best;
+}
+
+// ---------- Step 4: leaf-wise tree growth ----------
+struct Node {
+    int feature = -1, bin = -1;   // go left if bins[feature][row] <= bin
+    int left = -1, right = -1;    // -1 means this node is a leaf
+    double value = 0;             // leaf output: -G / (H + lambda)
+};
+
+struct Leaf {
+    int node = -1;
+    vector<int> rows;
+    Split split;                  // candidate best split (gain 0 = none)
+    double G = 0, H = 0;
+};
+
+struct Tree {
+    vector<Node> nodes;
+};
+
+Tree grow_tree(const Dataset& data, const vector<double>& grad, const vector<double>& hess,
+               int num_leaves, double lambda, int min_data) {
+    Tree tree;
+
+    auto make_leaf = [&](vector<int> rows) -> Leaf {
+        double G = 0, H = 0;
+        for (int i : rows) { G += grad[i]; H += hess[i]; }
+
+        Node nd;
+        nd.value = -G / (H + lambda);
+        tree.nodes.push_back(nd);
+
+        Leaf leaf;
+        leaf.node = tree.nodes.size() - 1;
+        leaf.G = G;
+        leaf.H = H;
+        if ((int)rows.size() >= 2 * min_data)
+            leaf.split = find_best_split(data, rows, grad, hess, lambda, min_data);
+        leaf.rows = move(rows);
+        return leaf;
+    };
+
+    auto cmp = [](const Leaf& a, const Leaf& b) { return a.split.gain < b.split.gain; };
+    priority_queue<Leaf, vector<Leaf>, decltype(cmp)> pq(cmp);
+
+    vector<int> all_rows(data.n_rows);
+    iota(all_rows.begin(), all_rows.end(), 0);
+    pq.push(make_leaf(move(all_rows)));
+    int n_leaves = 1;
+
+    while (n_leaves < num_leaves && !pq.empty()) {
+        if (pq.top().split.gain <= 0) break;
+
+        Leaf cur = pq.top();
+        pq.pop();
+
+        vector<int> left_rows, right_rows;
+        const auto& col = data.bins[cur.split.feature];
+        for (int i : cur.rows)
+            (col[i] <= cur.split.bin ? left_rows : right_rows).push_back(i);
+
+        Leaf L = make_leaf(move(left_rows));
+        Leaf R = make_leaf(move(right_rows));
+
+        tree.nodes[cur.node].feature = cur.split.feature;
+        tree.nodes[cur.node].bin     = cur.split.bin;
+        tree.nodes[cur.node].left    = L.node;
+        tree.nodes[cur.node].right   = R.node;
+
+        pq.push(move(L));
+        pq.push(move(R));
+        n_leaves++;
+    }
+    return tree;
+}
+
+// ---------- Step 5: prediction and boosting ----------
+// Walk the tree for a row of the (already binned) training data.
+double predict_row_binned(const Tree& tree, const Dataset& data, int row) {
+    int cur = 0;
+    while (tree.nodes[cur].left != -1) {
+        const Node& nd = tree.nodes[cur];
+        cur = (data.bins[nd.feature][row] <= nd.bin) ? nd.left : nd.right;
+    }
+    return tree.nodes[cur].value;
+}
+
+// Walk the tree for a raw feature vector x (uses the mappers to bin it).
+double predict_row_raw(const Tree& tree, const vector<BinMapper>& mappers, const vector<double>& x) {
+    int cur = 0;
+    while (tree.nodes[cur].left != -1) {
+        const Node& nd = tree.nodes[cur];
+        cur = (mappers[nd.feature].bin(x[nd.feature]) <= nd.bin) ? nd.left : nd.right;
+    }
+    return tree.nodes[cur].value;
+}
+
+struct Model {
+    double base = 0;
+    double lr = 0.1;
+    vector<Tree> trees;
+    vector<BinMapper> mappers;
+
+    double predict(const vector<double>& x) const {
+        double p = base;
+        for (const Tree& t : trees) p += lr * predict_row_raw(t, mappers, x);
+        return p;
+    }
+};
+
+Model train(const Dataset& data, int rounds, double lr, int num_leaves, double lambda, int min_data,
+            bool verbose = true) {
+    Model m;
+    m.lr = lr;
+    m.mappers = data.mappers;
+    m.base = init_score(data.y);
+
+    vector<double> pred(data.n_rows, m.base), grad, hess;
+    for (int r = 0; r < rounds; r++) {
+        compute_gradients(pred, data.y, grad, hess);
+        Tree t = grow_tree(data, grad, hess, num_leaves, lambda, min_data);
+        for (int i = 0; i < data.n_rows; i++)
+            pred[i] += lr * predict_row_binned(t, data, i);
+        m.trees.push_back(move(t));
+
+        if (verbose && (r % 20 == 0 || r == rounds - 1)) {
+            double mse = 0;
+            for (int i = 0; i < data.n_rows; i++) mse += (pred[i] - data.y[i]) * (pred[i] - data.y[i]);
+            cout << "round " << r << "  train MSE = " << mse / data.n_rows << '\n';
+        }
+    }
+    return m;
+}
+
+// ---------- test on toy data ----------
+int main() {
+    mt19937 rng(42);
+    uniform_real_distribution<double> U(-1, 1);
+    normal_distribution<double> noise(0, 0.1);
+
+    auto f = [](double a, double b, double c) { return 3 * a + sin(3 * b) + (c > 0 ? 1.0 : -1.0); };
+
+    auto gen = [&](int n, vector<vector<double>>& cols, vector<double>& y) {
+        cols.assign(3, vector<double>(n));
+        y.resize(n);
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < 3; j++) cols[j][i] = U(rng);
+            y[i] = f(cols[0][i], cols[1][i], cols[2][i]) + noise(rng);
+        }
+    };
+
+    vector<vector<double>> tr_cols, te_cols;
+    vector<double> tr_y, te_y;
+    gen(2000, tr_cols, tr_y);
+    gen(500, te_cols, te_y);
+
+    Dataset data = make_dataset(tr_cols, tr_y, 64);
+    Model m = train(data, 100, 0.1, 8, 1.0, 5);
+
+    double mse = 0;
+    for (int i = 0; i < 500; i++) {
+        vector<double> x = {te_cols[0][i], te_cols[1][i], te_cols[2][i]};
+        double e = m.predict(x) - te_y[i];
+        mse += e * e;
+    }
+    cout << "test MSE = " << mse / 500 << "  (noise floor = 0.01)\n";
+}
